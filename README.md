@@ -80,7 +80,7 @@ Tauri writes the APK below `src-tauri/gen/android/app/build/outputs/apk/`. Andro
 
 ## Optional classifier and translation models
 
-The default path works without custom weights. It tries `Xenova/paraphrase-multilingual-MiniLM-L12-v2` with q8 quantization, WebGPU first and WASM second. If model loading is unavailable (offline, unsupported browser, or blocked host), it uses built-in multilingual phrase patterns. To provide a custom classifier, train it to accept the MiniLM 384-dimensional mean-pooled embedding and output logits matching `public/models/labels.json`; then place the file at `public/models/termguard_classifier.onnx`.
+The worker returns an immediate local phrase-scan snapshot while the optional multilingual model loads, then updates it with batched semantic inference. It screens common policy-template boilerplate and compares semantic matches against neutral legal-language examples to reduce false flags. It tries `Xenova/paraphrase-multilingual-MiniLM-L12-v2` with q8 quantization, WebGPU first and WASM second. If model loading is unavailable (offline, unsupported browser, or blocked host), it keeps the built-in multilingual phrase result. To provide a custom classifier, train it to accept the MiniLM 384-dimensional mean-pooled embedding and output logits matching `public/models/labels.json`; then place the file at `public/models/termguard_classifier.onnx`.
 
 Summary translation first tries the browser's on-device `Translator` API. If absent, it can load `Xenova/nllb-200-distilled-600M` on demand. This is a large download and needs a compatible browser/runtime; if unavailable, the English summary remains visible with an explanatory notice.
 

@@ -2,7 +2,8 @@ import type { AnalysisResult, ClauseFinding, RiskCategory, Severity } from '../t
 
 const EMBEDDING_MODEL = 'Xenova/paraphrase-multilingual-MiniLM-L12-v2'
 const ONNX_WEB_VERSION = '1.22.0-dev.20250409-89f8206ba4'
-const MAX_CLAUSES = 120
+const MAX_CLAUSES = 400
+const EMBEDDING_BATCH_SIZE = 16
 
 type AnalysisRequest = { type: 'analyze'; id: string; text: string; baseUrl: string }
 type TranslationRequest = { type: 'translate'; id: string; lines: string[]; targetLanguage: string }
@@ -12,6 +13,12 @@ interface Clause {
   text: string
   start: number
   end: number
+}
+
+interface ClauseClassification {
+  category: RiskCategory | null
+  score: number
+  probabilities: Record<RiskCategory, number>
 }
 
 interface ClassifierBundle {
@@ -95,6 +102,35 @@ const PROTOTYPE_TEXTS: Record<RiskCategory, string[]> = {
   ],
 }
 
+const NEUTRAL_PROTOTYPE_TEXTS = [
+  'These terms and conditions govern your use of this website.',
+  'You must be at least eighteen years old to use this website.',
+  'All intellectual property rights in this website are reserved.',
+  'Do not copy or redistribute material published on this website.',
+  'This website is provided as is without warranties or representations.',
+  'Please contact us if you have questions about these terms.',
+  'You are responsible for keeping your account password confidential.',
+  'Access to certain website pages may be restricted.',
+  'The user agrees to follow applicable laws while using the website.',
+  'These terms apply to the use of the website and its published content.',
+  'You may not sell, rent, or sublicense material from this website.',
+  'Automated scraping or collection of website pages is prohibited.',
+  'Website use must not cause damage or impair availability.',
+]
+
+const BOILERPLATE_PATTERNS = [
+  /^do not copy[-\s]?paste this terms? of service legal page/i,
+  /terms?(?:\s*(?:and|&(?:amp;)?)\s*conditions)?\s+generator/i,
+  /privacy.?policy.?online/i,
+  /(?:if you require|if you have).{0,80}(?:questions|more information).{0,60}(?:contact|feel free)/i,
+  /\b(?:copyright|intellectual property rights|screenscrapers?|iframes?)\b/i,
+  /\b(?:republish|redistribute|reproduce|sub-?license)\b.{0,80}\b(?:material|content|pages?|website)\b/i,
+  /\bdata extraction\b|\bdata harvesting\b|\bautomated data collection activities on\b/i,
+  /\bwebsite is provided ["“]?as is["”]?\b/i,
+]
+
+const HEADING_PATTERN = /^(?:our )?(?:terms?(?: of service| (?:and|&(?:amp;)?) conditions)?|privacy policy|introduction|license to use website|acceptable use|restricted access|user content|no warranties|governing law|changes to these terms)$/i
+
 const LEXICAL_PATTERNS: Record<RiskCategory, RegExp[]> = {
   data_selling: [
     /\b(sell|sells|selling|sold|rent|rents|rented|data broker|advertising partner|ad partner)\b.{0,75}\b(personal|user|customer|location|browsing|usage|information|data)\b/i,
@@ -113,9 +149,9 @@ const LEXICAL_PATTERNS: Record<RiskCategory, RegExp[]> = {
     /\b(no|not) (?:right to|may not).{0,30}\b(class action|jury trial|court)\b/i,
   ],
   termination: [
-    /\b(suspend|suspension|terminate|termination|close|disable|revoke).{0,65}\b(account|access|service|membership|profile)\b/i,
-    /\b(account|access|service|membership|profile).{0,65}\b(suspend|terminate|close|disable|revoke)\b/i,
-    /\bwithout (?:notice|warning|reason)|at our (?:sole )?discretion|sin previo aviso|sans préavis|ohne vorankündigung|बिना सूचना/iu,
+    /\b(we|the company|the service|the provider).{0,55}\b(suspend|suspension|terminate|termination|close|disable|revoke).{0,45}\b(account|access|service|membership|profile)\b/i,
+    /\b(account|access|service|membership|profile).{0,55}\b(we|the company|the service|the provider).{0,30}\b(suspend|terminate|close|disable|revoke)\b/i,
+    /\b(?:we|the company|the service|the provider) may.{0,40}\b(terminate|suspend|close|disable|revoke)\b.{0,40}\b(account|access|service)\b/i,
   ],
   data_collection: [
     /\b(collect|collects|gather|track|tracking|retain|store|process).{0,65}\b(personal|location|contact|biometric|usage|device|browsing|information|data)\b/i,
@@ -123,7 +159,8 @@ const LEXICAL_PATTERNS: Record<RiskCategory, RegExp[]> = {
     /\b(recopilamos|recoge|données personnelles|personenbezogene daten|व्यक्तिगत जानकारी|వ్యక్తిగత డేటా|தனிப்பட்ட தரவு)\b/iu,
   ],
   protections: [
-    /\b(do not|don't|never) sell.{0,45}\b(data|information)\b|\bno sale of (?:your )?(?:personal )?(?:data|information)\b/i,
+    /\b(do not|don't|never|will not|won't) sell.{0,45}\b(data|information)\b|\bno sale of (?:your )?(?:personal )?(?:data|information)\b/i,
+    /\b(do not|don't|never|will not|won't) (?:sell|share|collect|track|store|retain).{0,45}\b(personal|user|customer|location|information|data)\b/i,
     /\b(opt out|opt-out|delete|erase|export).{0,55}\b(data|information|account|personal)\b|\b(data|information|account).{0,55}\b(delete|erase|export)\b/i,
     /\b(end-to-end encryption|encrypted at rest|cancel at any time|at any time you can cancel)\b/i,
     /\b(you can|you may).{0,40}\b(delete|opt out|export|withdraw consent|cancel at any time)\b/i,
@@ -158,6 +195,7 @@ let featurePipelinePromise: Promise<any> | null = null
 let translationPipeline: any = null
 let translationPipelinePromise: Promise<any> | null = null
 let prototypeVectors: Partial<Record<RiskCategory, number[]>> | null = null
+let neutralPrototypes: number[][] = []
 let activeEngine: AnalysisResult['engine'] = 'Lexical fallback'
 let activeDevice: 'webgpu' | 'wasm' | null = null
 let classifierBundle: ClassifierBundle | null = null
@@ -174,6 +212,9 @@ async function analyzePolicy(request: AnalysisRequest): Promise<void> {
   const clauses = splitIntoClauses(text)
   const truncated = clauses.length > MAX_CLAUSES
   const selectedClauses = clauses.slice(0, MAX_CLAUSES)
+  const scanClauses = selectedClauses
+    .map((clause, index) => ({ clause, index }))
+    .filter(({ clause }) => !isBoilerplateClause(clause.text))
   const findings: ClauseFinding[] = []
   let embedding: number[] = []
   let latencyTotal = 0
@@ -181,7 +222,16 @@ async function analyzePolicy(request: AnalysisRequest): Promise<void> {
   const probabilityTotals = EMPTY_PROBABILITIES()
   let probabilityCount = 0
 
-  sendProgress(id, 'starting', 0, selectedClauses.length, 'Preparing clauses for a private scan')
+  sendProgress(id, 'analyzing', 0, scanClauses.length, 'Running the instant local phrase scan')
+  const quickResult = buildQuickResult(selectedClauses, truncated)
+  if (!scanClauses.length) {
+    sendProgress(id, 'complete', 0, 0, 'Boilerplate screened · no clauses needed model analysis')
+    self.postMessage({ type: 'result', id, result: quickResult, provisional: false })
+    return
+  }
+
+  self.postMessage({ type: 'result', id, result: quickResult, provisional: true })
+  sendProgress(id, 'loading', 0, 0, 'Quick scan ready · preparing the multilingual model for a deeper pass')
 
   try {
     const ready = await loadEmbeddingPipeline(id)
@@ -195,6 +245,7 @@ async function analyzePolicy(request: AnalysisRequest): Promise<void> {
           activeDevice = null
           activeEngine = 'Lexical fallback'
           prototypeVectors = null
+          neutralPrototypes = []
         }
       }
       if (featurePipeline) classifierBundle = classifierBundle ?? await loadCustomClassifier(baseUrl)
@@ -206,72 +257,57 @@ async function analyzePolicy(request: AnalysisRequest): Promise<void> {
   }
 
   if (truncated) {
-    sendProgress(id, 'analyzing', 0, selectedClauses.length, `Scanning the first ${MAX_CLAUSES} clauses to keep this run responsive`)
+    sendProgress(id, 'analyzing', 0, scanClauses.length, `Scanning substantive clauses from the first ${MAX_CLAUSES} clauses`)
   } else if (activeEngine === 'Lexical fallback') {
-    sendProgress(id, 'analyzing', 0, selectedClauses.length, 'Using the built-in multilingual phrase fallback')
+    sendProgress(id, 'analyzing', 0, scanClauses.length, 'Using the built-in multilingual phrase fallback')
   } else {
-    sendProgress(id, 'analyzing', 0, selectedClauses.length, `Scanning clauses with ${activeEngine}`)
+    sendProgress(id, 'analyzing', 0, scanClauses.length, `Scanning substantive clauses with ${activeEngine}`)
   }
 
-  for (let index = 0; index < selectedClauses.length; index += 1) {
-    const clause = selectedClauses[index]
-    let vector: number[] = []
+  for (let batchStart = 0; batchStart < scanClauses.length; batchStart += EMBEDDING_BATCH_SIZE) {
+    const batch = scanClauses.slice(batchStart, batchStart + EMBEDDING_BATCH_SIZE)
+    let vectors: number[][] = []
 
     if (featurePipeline) {
+      let inference: { vectors: number[][]; elapsed: number } | null = null
       try {
-        const startedAt = performance.now()
-        vector = await embedText(clause.text)
-        latencyTotal += performance.now() - startedAt
-        inferredClauses += 1
-        if (vector.length) embedding = vector
+        inference = await timeEmbedBatch(batch.map(({ clause }) => clause.text))
       } catch {
         if (activeDevice === 'webgpu' && await switchToWasmFallback(id)) {
           try {
-            const retryStartedAt = performance.now()
-            vector = await embedText(clause.text)
-            latencyTotal += performance.now() - retryStartedAt
-            inferredClauses += 1
-            if (vector.length) embedding = vector
+            inference = await timeEmbedBatch(batch.map(({ clause }) => clause.text))
           } catch {
-            featurePipeline = null
-            activeDevice = null
-            prototypeVectors = null
-            activeEngine = 'Lexical fallback'
+            useLexicalFallback()
           }
         } else {
-          featurePipeline = null
-          activeDevice = null
-          prototypeVectors = null
-          activeEngine = 'Lexical fallback'
+          useLexicalFallback()
         }
+      }
+
+      if (inference) {
+        vectors = inference.vectors
+        latencyTotal += inference.elapsed
+        inferredClauses += vectors.length
+        embedding = vectors.at(-1) ?? embedding
       }
     }
 
-    const classification = await classifyClause(clause.text, vector)
-    CATEGORY_ORDER.forEach((category) => { probabilityTotals[category] += classification.probabilities[category] })
-    probabilityCount += 1
-    if (classification.category && classification.score >= (classification.category === 'protections' ? 0.39 : 0.34)) {
-      const details = CATEGORY_EXPLANATIONS[classification.category]
-      findings.push({
-        id: `f-${index}-${clause.start}`,
-        text: clause.text,
-        start: clause.start,
-        end: clause.end,
-        category: classification.category,
-        score: round(classification.score, 3),
-        severity: getSeverity(classification.category, classification.score),
-        title: details.title,
-        explanation: details.explanation,
-      })
-    }
+    for (let offset = 0; offset < batch.length; offset += 1) {
+      const { clause, index } = batch[offset]
+      const classification = await classifyClause(clause.text, vectors[offset] ?? [])
+      CATEGORY_ORDER.forEach((category) => { probabilityTotals[category] += classification.probabilities[category] })
+      probabilityCount += 1
+      const finding = createFinding(clause, index, classification)
+      if (finding) findings.push(finding)
 
-    sendProgress(
-      id,
-      'analyzing',
-      index + 1,
-      selectedClauses.length,
-      `Clause ${index + 1} of ${selectedClauses.length}${classification.category ? ` · ${CATEGORY_EXPLANATIONS[classification.category].title}` : ' · no strong signal'}`,
-    )
+      sendProgress(
+        id,
+        'analyzing',
+        batchStart + offset + 1,
+        scanClauses.length,
+        `Clause ${batchStart + offset + 1} of ${scanClauses.length}${classification.category ? ` · ${CATEGORY_EXPLANATIONS[classification.category].title}` : ' · no strong signal'}`,
+      )
+    }
   }
 
   const riskFindings = findings.filter((finding) => finding.category !== 'protections')
@@ -294,8 +330,81 @@ async function analyzePolicy(request: AnalysisRequest): Promise<void> {
     truncated,
   }
 
-  sendProgress(id, 'complete', selectedClauses.length, selectedClauses.length, 'Scan complete · your policy stayed on this device')
-  self.postMessage({ type: 'result', id, result })
+  sendProgress(id, 'complete', scanClauses.length, scanClauses.length, 'Scan complete · your policy stayed on this device')
+  self.postMessage({ type: 'result', id, result, provisional: false })
+}
+
+function buildQuickResult(clauses: Clause[], truncated: boolean): AnalysisResult {
+  const findings: ClauseFinding[] = []
+  const probabilityTotals = EMPTY_PROBABILITIES()
+  let probabilityCount = 0
+
+  clauses.forEach((clause, index) => {
+    const signals = scoreLexicalSignals(clause.text)
+    if (isBoilerplateClause(clause.text, signals)) return
+    const probabilities = softmax(CATEGORY_ORDER.map((category) => signals[category] * 8))
+    probabilityCount += 1
+    const classificationProbabilities = EMPTY_PROBABILITIES()
+    CATEGORY_ORDER.forEach((category, categoryIndex) => {
+      classificationProbabilities[category] = probabilities[categoryIndex] ?? 0
+      probabilityTotals[category] += classificationProbabilities[category]
+    })
+    const best = CATEGORY_ORDER
+      .map((category) => ({ category, score: signals[category] }))
+      .sort((left, right) => right.score - left.score)[0]
+    const finding = createFinding(clause, index, {
+      category: best.score > 0.22 ? best.category : null,
+      score: best.score,
+      probabilities: classificationProbabilities,
+    })
+    if (finding) findings.push(finding)
+  })
+
+  findings.sort((left, right) => right.score - left.score || left.start - right.start)
+  const riskScore = scorePolicy(findings.filter((finding) => finding.category !== 'protections'))
+  return {
+    findings,
+    riskScore,
+    summary: buildSummary(findings, riskScore),
+    engine: 'Lexical fallback',
+    model: 'Instant local phrase scan',
+    quantization: 'n/a · quick pass',
+    latencyMsPerClause: 0,
+    embedding: [],
+    probabilities: normalizeProbabilities(probabilityTotals, probabilityCount),
+    analyzedClauses: clauses.length,
+    truncated,
+  }
+}
+
+function createFinding(clause: Clause, index: number, classification: ClauseClassification): ClauseFinding | null {
+  if (!classification.category || classification.score < (classification.category === 'protections' ? 0.39 : 0.34)) return null
+  const details = CATEGORY_EXPLANATIONS[classification.category]
+  return {
+    id: `f-${index}-${clause.start}`,
+    text: clause.text,
+    start: clause.start,
+    end: clause.end,
+    category: classification.category,
+    score: round(classification.score, 3),
+    severity: getSeverity(classification.category, classification.score),
+    title: details.title,
+    explanation: details.explanation,
+  }
+}
+
+async function timeEmbedBatch(texts: string[]): Promise<{ vectors: number[][]; elapsed: number }> {
+  const startedAt = performance.now()
+  const vectors = await embedTexts(texts)
+  return { vectors, elapsed: performance.now() - startedAt }
+}
+
+function useLexicalFallback() {
+  featurePipeline = null
+  activeDevice = null
+  prototypeVectors = null
+  neutralPrototypes = []
+  activeEngine = 'Lexical fallback'
 }
 
 async function loadEmbeddingPipeline(id: string): Promise<boolean> {
@@ -377,6 +486,7 @@ async function switchToWasmFallback(id: string): Promise<boolean> {
     featurePipelinePromise = null
     activeDevice = null
     prototypeVectors = null
+    neutralPrototypes = []
     activeEngine = 'Lexical fallback'
     return false
   }
@@ -386,15 +496,12 @@ async function loadPrototypes(id: string): Promise<void> {
   if (!featurePipeline || prototypeVectors) return
   const entries = CATEGORY_ORDER.flatMap((category) => PROTOTYPE_TEXTS[category].map((text) => ({ category, text })))
   sendProgress(id, 'loading', 0, entries.length, 'Building multilingual semantic reference vectors')
-  const output = await featurePipeline(entries.map((entry) => entry.text), { pooling: 'mean', normalize: true })
-  const data = Array.from(output.data as ArrayLike<number>)
-  const dimension = Number(output.dims?.[output.dims.length - 1] ?? 384)
-  if (!dimension || data.length < entries.length * dimension) throw new Error('Unexpected embedding dimensions')
+  const vectors = await embedTexts([...entries.map((entry) => entry.text), ...NEUTRAL_PROTOTYPE_TEXTS])
+  if (!vectors.length || vectors[0].length !== 384) throw new Error('Unexpected embedding dimensions')
 
   const grouped: Partial<Record<RiskCategory, number[][]>> = {}
   entries.forEach((entry, index) => {
-    const vector = data.slice(index * dimension, (index + 1) * dimension)
-    ;(grouped[entry.category] ??= []).push(vector)
+    ;(grouped[entry.category] ??= []).push(vectors[index])
   })
 
   prototypeVectors = {}
@@ -402,6 +509,7 @@ async function loadPrototypes(id: string): Promise<void> {
     const vectors = grouped[category] ?? []
     if (vectors.length) prototypeVectors[category] = normalizeVector(meanVectors(vectors))
   }
+  neutralPrototypes = vectors.slice(entries.length).map(normalizeVector)
 }
 
 async function loadCustomClassifier(baseUrl: string): Promise<ClassifierBundle | null> {
@@ -439,14 +547,18 @@ async function loadCustomClassifier(baseUrl: string): Promise<ClassifierBundle |
   return classifierBundle
 }
 
-async function embedText(text: string): Promise<number[]> {
+async function embedTexts(texts: string[]): Promise<number[][]> {
   if (!featurePipeline) return []
-  const output = await featurePipeline(text, { pooling: 'mean', normalize: true })
-  return Array.from(output.data as ArrayLike<number>).slice(0, Number(output.dims?.at(-1) ?? 384))
+  const output = await featurePipeline(texts, { pooling: 'mean', normalize: true })
+  const data = Array.from(output.data as ArrayLike<number>)
+  const dimension = Number(output.dims?.at(-1) ?? 384)
+  if (dimension !== 384 || data.length < texts.length * dimension) throw new Error('Unexpected embedding dimensions')
+  return texts.map((_, index) => data.slice(index * dimension, (index + 1) * dimension))
 }
 
-async function classifyClause(text: string, vector: number[]): Promise<{ category: RiskCategory | null; score: number; probabilities: Record<RiskCategory, number> }> {
+async function classifyClause(text: string, vector: number[]): Promise<ClauseClassification> {
   const lexical = scoreLexicalSignals(text)
+  const lexicalBest = highestScore(lexical)
 
   if (classifierBundle && vector.length) {
     try {
@@ -461,8 +573,13 @@ async function classifyClause(text: string, vector: number[]): Promise<{ categor
         const category = LABEL_ALIASES[label.toLowerCase().replace(/[^a-z0-9_]/g, '_')]
         if (category) probabilities[category] = Math.max(probabilities[category], scores[index] ?? 0)
       })
-      const best = highestProbability(probabilities)
-      if (best && best.score > 0) return { category: best.category, score: Math.max(best.score, lexical[best.category] * 0.9), probabilities }
+      const ranked = CATEGORY_ORDER.map((category) => ({ category, score: probabilities[category] })).sort((left, right) => right.score - left.score)
+      if (lexicalBest.score >= 0.43) {
+        return { category: lexicalBest.category, score: Math.max(lexicalBest.score, probabilities[lexicalBest.category] * 0.65), probabilities }
+      }
+      if (ranked[0].score >= 0.62 && ranked[0].score - ranked[1].score >= 0.16) {
+        return { category: ranked[0].category, score: ranked[0].score, probabilities }
+      }
     } catch {
       // The semantic prototype classifier remains available if an optional custom head is invalid.
     }
@@ -477,15 +594,21 @@ async function classifyClause(text: string, vector: number[]): Promise<{ categor
   const normalizedProbabilities = EMPTY_PROBABILITIES()
   CATEGORY_ORDER.forEach((category, index) => { normalizedProbabilities[category] = probabilities[index] ?? 0 })
 
-  const best = CATEGORY_ORDER
-    .map((category) => ({ category, score: evidence[category] }))
-    .sort((a, b) => b.score - a.score)[0]
-
-  return {
-    category: best.score > 0.22 ? best.category : null,
-    score: best.score,
-    probabilities: normalizedProbabilities,
+  const semanticRanked = CATEGORY_ORDER.map((category) => ({ category, score: semantic[category] })).sort((left, right) => right.score - left.score)
+  if (lexicalBest.score >= 0.43) {
+    return {
+      category: lexicalBest.category,
+      score: Math.max(lexicalBest.score, semantic[lexicalBest.category] * 0.65),
+      probabilities: normalizedProbabilities,
+    }
   }
+
+  const semanticHasMargin = semanticRanked[0].score - semanticRanked[1].score >= 0.12
+  if (semanticRanked[0].score >= 0.52 && semanticHasMargin) {
+    return { category: semanticRanked[0].category, score: semanticRanked[0].score, probabilities: normalizedProbabilities }
+  }
+
+  return { category: null, score: 0, probabilities: normalizedProbabilities }
 }
 
 function scoreLexicalSignals(text: string): Record<RiskCategory, number> {
@@ -494,17 +617,36 @@ function scoreLexicalSignals(text: string): Record<RiskCategory, number> {
     const hits = LEXICAL_PATTERNS[category].reduce((count, pattern) => count + (pattern.test(text) ? 1 : 0), 0)
     scores[category] = Math.min(0.96, hits === 0 ? 0 : 0.43 + (hits - 1) * 0.2)
   }
+
+  const positiveAfterContrast = /\b(?:but|however|although|except|instead)\b.{0,90}\b(?:sell|rent|share|disclose|collect|track|retain|store|process)\b/i.test(text)
+  const negatedSale = /\b(?:do not|don't|never|cannot|can't|will not|won't)\s+(?:sell|rent|share|disclose)\b/i.test(text)
+  const negatedCollection = /\b(?:do not|don't|never|cannot|can't|will not|won't)\s+(?:collect|track|retain|store|process)\b/i.test(text)
+  if (!positiveAfterContrast && negatedSale) scores.data_selling = 0
+  if (!positiveAfterContrast && negatedCollection) scores.data_collection = 0
   return scores
+}
+
+function isBoilerplateClause(text: string, signals = scoreLexicalSignals(text)): boolean {
+  if (Object.values(signals).some((score) => score >= 0.43)) return false
+  const normalized = text.replace(/\s+/g, ' ').trim()
+  const wordCount = normalized.match(/[\p{L}\p{N}]+/gu)?.length ?? 0
+  if (wordCount <= 3 || HEADING_PATTERN.test(normalized)) return true
+  if (/^(?:www\.)?[\w.-]+\.(?:com|org|net|io|co)$/i.test(normalized)) return true
+  return BOILERPLATE_PATTERNS.some((pattern) => pattern.test(normalized))
 }
 
 function scoreSemanticSignals(vector: number[]): Record<RiskCategory, number> {
   const scores = EMPTY_PROBABILITIES()
   if (!prototypeVectors) return scores
+  const neutralSimilarity = neutralPrototypes.length
+    ? Math.max(...neutralPrototypes.map((prototype) => cosineSimilarity(vector, prototype)))
+    : 0.42
   for (const category of CATEGORY_ORDER) {
     const prototype = prototypeVectors[category]
     if (!prototype) continue
     const similarity = cosineSimilarity(vector, prototype)
-    scores[category] = clamp((similarity - 0.34) / 0.34, 0, category === 'protections' ? 0.76 : 0.84)
+    const margin = similarity - neutralSimilarity
+    scores[category] = clamp((margin - 0.045) / 0.19, 0, category === 'protections' ? 0.64 : 0.72)
   }
   return scores
 }
@@ -584,9 +726,12 @@ function scorePolicy(findings: ClauseFinding[]): number {
     const weight = finding.category === 'data_selling' ? 1.15 : finding.category === 'billing' || finding.category === 'arbitration' ? 1.05 : 0.88
     return sum + finding.score * weight
   }, 0)
+  const totalWeight = findings.reduce((sum, finding) => sum + (finding.category === 'data_selling' ? 1.15 : finding.category === 'billing' || finding.category === 'arbitration' ? 1.05 : 0.88), 0)
   const strongest = Math.max(...findings.map((finding) => finding.score))
-  const accumulation = Math.min(0.42, Math.max(0, findings.length - 1) * 0.075)
-  return Math.round(clamp((strongest * 0.58 + weighted * 0.16 + accumulation) * 100, 0, 100))
+  const average = weighted / (totalWeight || 1)
+  const categoryBreadth = new Set(findings.map((finding) => finding.category)).size / 5
+  const frequency = Math.min(1, findings.length / 6)
+  return Math.round(clamp((strongest * 0.52 + average * 0.28 + categoryBreadth * 0.12 + frequency * 0.08) * 100, 0, 100))
 }
 
 function buildSummary(findings: ClauseFinding[], riskScore: number): string[] {
@@ -654,7 +799,7 @@ function getSeverity(category: RiskCategory, score: number): Severity {
   return 'low'
 }
 
-function highestProbability(probabilities: Record<RiskCategory, number>) {
+function highestScore(probabilities: Record<RiskCategory, number>) {
   return CATEGORY_ORDER
     .map((category) => ({ category, score: probabilities[category] }))
     .sort((a, b) => b.score - a.score)[0]

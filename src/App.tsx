@@ -44,7 +44,7 @@ type FilterId = 'all' | RiskCategory
 
 type WorkerReply =
   | { type: 'progress'; id: string; phase: AnalysisPhase; current: number; total: number; message: string }
-  | { type: 'result'; id: string; result: AnalysisResult }
+  | { type: 'result'; id: string; result: AnalysisResult; provisional: boolean }
   | { type: 'translation'; id: string; lines: string[]; targetLanguage: string; warning: string | null }
 
 const MAX_POLICY_CHARACTERS = 200_000
@@ -72,6 +72,7 @@ export default function App() {
   const [translationWarning, setTranslationWarning] = useState<string | null>(null)
   const [translationLoading, setTranslationLoading] = useState(false)
   const [result, setResult] = useState<AnalysisResult | null>(null)
+  const [isProvisional, setIsProvisional] = useState(false)
   const [progress, setProgress] = useState<AnalysisProgress>(INITIAL_PROGRESS)
   const [isScanning, setIsScanning] = useState(false)
   const [isDragging, setIsDragging] = useState(false)
@@ -113,10 +114,11 @@ export default function App() {
 
       if (message.type === 'result' && message.id === activeJobIdRef.current) {
         setResult(message.result)
-        setIsScanning(false)
+        setIsProvisional(message.provisional)
+        setIsScanning(message.provisional)
         setSelectedFindingId(message.result.findings[0]?.id ?? null)
         setActiveFilter('all')
-        if (message.result.riskScore < 20) {
+        if (!message.provisional && message.result.riskScore < 20) {
           void import('canvas-confetti').then(({ default: confetti }) => {
             confetti({
               particleCount: 46,
@@ -141,6 +143,7 @@ export default function App() {
     worker.onerror = () => {
       setError('The local analysis worker stopped unexpectedly. Try the scan again.')
       setIsScanning(false)
+      setIsProvisional(false)
       setTranslationLoading(false)
     }
 
@@ -151,7 +154,7 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    if (!result || targetLanguage === 'en') {
+    if (!result || isProvisional || targetLanguage === 'en') {
       setTranslationLines(null)
       setTranslationWarning(null)
       setTranslationLoading(false)
@@ -166,7 +169,7 @@ export default function App() {
     setTranslationWarning(null)
     setTranslationLoading(true)
     worker.postMessage({ type: 'translate', id, lines: result.summary, targetLanguage })
-  }, [result, targetLanguage])
+  }, [isProvisional, result, targetLanguage])
 
   useEffect(() => {
     if (result) resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -194,6 +197,7 @@ export default function App() {
     setContent(sourceText)
     if (sourceName) setFileName(sourceName)
     setResult(null)
+    setIsProvisional(false)
     setError('')
     setNotice('')
     setSelectedFindingId(null)
@@ -283,7 +287,7 @@ export default function App() {
   async function exportReport() {
     if (!result) return
     const report = [
-      'TERMGUARD AI · POLICY SNAPSHOT',
+      'TERMGUARD · POLICY SNAPSHOT',
       `Risk score: ${result.riskScore}/100 (${result.engine})`,
       '',
       'WHAT IT ACTUALLY DOES (IN SMALL)',
@@ -320,6 +324,11 @@ export default function App() {
     event.currentTarget.style.setProperty('--spot-y', `${event.clientY - bounds.top}px`)
   }
 
+  function trackAmbient(event: MouseEvent<HTMLDivElement>) {
+    event.currentTarget.style.setProperty('--cursor-x', `${event.clientX}px`)
+    event.currentTarget.style.setProperty('--cursor-y', `${event.clientY}px`)
+  }
+
   const clauseEstimate = content.trim()
     ? content.split(/(?<=[.!?。！？])\s+|[\n;；]+/u).filter((part) => part.trim().length >= 12).length
     : 0
@@ -329,7 +338,7 @@ export default function App() {
   const isTranslated = targetLanguage !== 'en' && translationLines !== null && translationWarning === null
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" onMouseMove={trackAmbient}>
       <div className="ambient ambient-one" />
       <div className="ambient ambient-two" />
       <div className="grid-wash" />
@@ -367,7 +376,7 @@ export default function App() {
             transition={{ duration: 0.6, ease: [0.2, 0.7, 0.2, 1] }}
           >
             <div className="hero-kicker"><span className="kicker-dot" /> YOUR TERMS, DECODED ON DEVICE <span className="kicker-line" /></div>
-            <h1>Read the fine print.<br /><span>Keep the upper hand.</span></h1>
+            <h1><motion.span className="hero-title-line" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.1, duration: 0.55 }}>Read the fine print.</motion.span><br /><motion.span className="hero-title-line hero-title-accent" initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.22, duration: 0.65 }}>Keep the upper hand.</motion.span></h1>
             <p className="hero-description">
               Paste a policy. Get the parts that matter in plain English.
               <br className="desktop-break" /> No account, no upload, no legalese degree required.
@@ -383,11 +392,15 @@ export default function App() {
             className="hero-orbit-card"
             initial={{ opacity: 0, scale: 0.94, x: 12 }}
             animate={{ opacity: 1, scale: 1, x: 0 }}
+            whileHover={{ rotateX: -3, rotateY: 4, scale: 1.025 }}
+            style={{ transformPerspective: 900 }}
+            onMouseMove={spotlight}
             transition={{ duration: 0.7, delay: 0.14 }}
           >
             <div className="orbit-ring ring-back" />
             <div className="orbit-ring ring-front" />
-            <motion.div className="orbit-core" animate={{ rotate: 360 }} transition={{ duration: 22, repeat: Infinity, ease: 'linear' }}>
+            <motion.div className="orbit-trace" animate={{ rotate: 360 }} transition={{ duration: 18, repeat: Infinity, ease: 'linear' }}><span className="orbit-beam" /></motion.div>
+            <motion.div className="orbit-core" animate={{ scale: [0.96, 1.045, 0.96], boxShadow: ['0 0 28px rgba(67, 219, 165, 0.11)', '0 0 50px rgba(67, 219, 165, 0.22)', '0 0 28px rgba(67, 219, 165, 0.11)'] }} transition={{ duration: 3.6, repeat: Infinity, ease: 'easeInOut' }}>
               <ShieldCheck size={31} strokeWidth={1.6} />
             </motion.div>
             <motion.span className="orbit-node node-one" animate={{ y: [0, -5, 0] }} transition={{ duration: 3.4, repeat: Infinity, ease: 'easeInOut' }}><LockKeyhole size={14} /></motion.span>
@@ -500,12 +513,25 @@ export default function App() {
           {isScanning && (
             <motion.section className="scan-console glass-panel" initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} aria-live="polite" aria-busy="true">
               <div className="scan-console-left">
-                <div className="scan-icon"><ScanLine size={18} /></div>
+                <div className="scan-reactor" aria-hidden="true">
+                  <motion.span className="reactor-ring reactor-ring-one" animate={{ rotate: 360 }} transition={{ duration: 7, repeat: Infinity, ease: 'linear' }} />
+                  <motion.span className="reactor-ring reactor-ring-two" animate={{ rotate: -360 }} transition={{ duration: 11, repeat: Infinity, ease: 'linear' }} />
+                  <motion.span className="reactor-orbit-dot" animate={{ rotate: 360 }} transition={{ duration: 5, repeat: Infinity, ease: 'linear' }} />
+                  <motion.div className="reactor-core" animate={{ scale: [0.92, 1.06, 0.92] }} transition={{ duration: 1.9, repeat: Infinity, ease: 'easeInOut' }}><ScanLine size={17} /></motion.div>
+                </div>
                 <div><div className="eyebrow">NEURAL CLAUSE SCAN</div><h3>{progress.phase === 'loading' ? 'Warming up the model' : 'Reading between the lines'}</h3><p>{progress.message}</p></div>
               </div>
               <div className="scan-console-right">
                 <div className="scan-progress-meta"><span>{progress.current} / {progress.total || '…'} clauses</span><span>{progressPercent}%</span></div>
                 <div className="scan-progress-track"><motion.i animate={{ width: `${progressPercent}%` }} transition={{ duration: 0.35 }} /></div>
+                <div className="scan-telemetry">
+                  <div className="scan-stages"><span className="scan-stage done"><Check size={10} /> QUICK PASS</span><span className="scan-stage current"><i /> SEMANTIC MAP</span><span className="scan-stage next">PLAIN ENGLISH</span></div>
+                  <div className="scan-waveform" aria-hidden="true">
+                    {Array.from({ length: 28 }, (_, index) => (
+                      <motion.i key={index} animate={{ scaleY: [0.18, 0.32 + ((index * 13) % 53) / 100, 0.22] }} transition={{ duration: 0.72 + (index % 5) * 0.14, repeat: Infinity, repeatType: 'mirror', delay: index * 0.018, ease: 'easeInOut' }} />
+                    ))}
+                  </div>
+                </div>
                 <div className="scan-ticker"><motion.span animate={{ x: ['-10%', '115%'] }} transition={{ duration: 2.1, repeat: Infinity, ease: 'linear' }} />PRIVATE WORKER THREAD · NO NETWORK REQUESTS WITH YOUR TEXT</div>
               </div>
               <div className="laser-sweep" />
@@ -517,7 +543,7 @@ export default function App() {
           {result && (
             <motion.section ref={resultsRef} className="results-section" initial={{ opacity: 0, y: 22 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.5 }} aria-labelledby="result-title">
               <div className="results-header">
-                <div><div className="hero-kicker result-kicker"><span className="kicker-dot" /> SCAN COMPLETE <span className="kicker-line" /></div><h2 id="result-title">Your policy, <span>decoded.</span></h2><p>{result.analyzedClauses} clauses reviewed · {result.engine} · text stayed on your device</p></div>
+                <div><div className="hero-kicker result-kicker"><span className="kicker-dot" /> {isProvisional ? 'QUICK PASS · ML REFINEMENT RUNNING' : 'SCAN COMPLETE'} <span className="kicker-line" /></div><h2 id="result-title">Your policy, <span>decoded.</span></h2><p>{isProvisional ? `${result.analyzedClauses} clauses quick-checked · score may update when multilingual analysis finishes` : `${result.analyzedClauses} clauses reviewed · ${result.engine} · text stayed on your device`}</p></div>
                 <div className="result-header-actions">
                   <label className="language-picker"><Globe2 size={14} /><select value={targetLanguage} onChange={(event) => setTargetLanguage(event.currentTarget.value)} aria-label="Translate summary"><option value="en">English</option><option value="hi">हिन्दी</option><option value="te">తెలుగు</option><option value="ta">தமிழ்</option><option value="es">Español</option><option value="de">Deutsch</option><option value="fr">Français</option></select><ChevronDown size={12} /></label>
                   <button className="button button-quiet export-button" type="button" onClick={() => void exportReport()}><ArrowDownToLine size={15} /> Export report</button>
@@ -531,7 +557,7 @@ export default function App() {
 
               <div className="result-overview">
                 <motion.div className="risk-panel glass-panel spotlight-card" onMouseMove={spotlight} initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.04 }}>
-                  <div className="risk-panel-top"><div><div className="eyebrow">YOUR POLICY SCORE</div><strong className="risk-panel-title">A useful signal, not a verdict.</strong></div><span className={`risk-state ${result.riskScore >= 56 ? 'state-high' : result.riskScore >= 26 ? 'state-mid' : 'state-low'}`}>{result.riskScore >= 56 ? 'REVIEW CLOSELY' : result.riskScore >= 26 ? 'A FEW WATCH-OUTS' : 'LOW SIGNAL'}</span></div>
+                  <div className="risk-panel-top"><div><div className="eyebrow">YOUR POLICY SCORE</div><strong className="risk-panel-title">{isProvisional ? 'Preliminary signal; score may change.' : 'A useful signal, not a verdict.'}</strong></div><span className={`risk-state ${result.riskScore >= 56 ? 'state-high' : result.riskScore >= 26 ? 'state-mid' : 'state-low'}`}>{result.riskScore >= 56 ? 'REVIEW CLOSELY' : result.riskScore >= 26 ? 'A FEW WATCH-OUTS' : 'LOW SIGNAL'}</span></div>
                   <div className="risk-gauge-row"><RiskGauge score={result.riskScore} /><div className="risk-context"><div className="risk-context-number">{result.findings.filter((finding) => finding.category !== 'protections').length}<span>risk flags</span></div><div className="risk-context-divider" /><div className="risk-context-number">{result.findings.filter((finding) => finding.category === 'protections').length}<span>protections found</span></div></div></div>
                   <div className="risk-panel-foot"><span><span className="risk-foot-dot" /> Severity-weighted clause score</span><span>Not legal advice</span></div>
                 </motion.div>
