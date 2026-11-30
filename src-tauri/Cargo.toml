@@ -1,0 +1,19 @@
+[package]
+name = "termguard"
+version = "1.0.0"
+description = "TermGuard desktop and mobile shell"
+authors = ["TermGuard"]
+edition = "2021"
+
+[lib]
+name = "termguard_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"

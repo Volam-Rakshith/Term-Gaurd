@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "input": "embedding",
+  "output": "logits",
+  "embeddingDimension": 384,
+  "labels": [
+    "data_selling",
+    "billing",
+    "arbitration",
+    "termination",
+    "data_collection",
+    "protections"
+  ],
+  "note": "Optional classifier weights belong at /models/termguard_classifier.onnx. Train the model to accept one 384-dimensional MiniLM embedding and return logits in this label order."
+}
